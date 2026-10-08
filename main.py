@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 QuickNosh Express — Cloud-Hosted Salesforce & JetArm Fulfillment API
-Ultra-Clean, Minimalist Status Page Edition
+Ultra-Clean, Minimalist Status Page Edition with Full Raw JSON Logging
 """
 
 import os
@@ -11,7 +11,8 @@ import json
 import secrets
 import threading
 import logging
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, HTTPServer
 import requests
 
@@ -32,6 +33,9 @@ SALESFORCE_CLIENT_ID     = os.environ.get("SALESFORCE_CLIENT_ID", "YOUR_SALESFOR
 SALESFORCE_CLIENT_SECRET = os.environ.get("SALESFORCE_CLIENT_SECRET", "YOUR_SALESFORCE_CONNECTED_APP_CONSUMER_SECRET")
 
 active_tokens = {}
+
+# Last raw pick requests received (in-memory; cleared on service restart)
+recent_picks = deque(maxlen=10)
 
 # ==============================================================================
 # 2. ULTRA-CLEAN MINIMAL STATUS PAGE (GET /)
@@ -145,7 +149,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     </div>
 
     <div class="footer">
-      Connected to Salesforce D2C Commerce &middot; Ready for Postman Calls
+      Connected to Salesforce D2C Commerce &middot; Ready for Orders
     </div>
   </div>
 </body>
@@ -170,41 +174,71 @@ def validate_bearer_token(auth_header):
 # 4. SALESFORCE APEX REST CALLBACK CLIENT
 # ==============================================================================
 def send_packed_callback_to_salesforce(cart_id, packing_request_id, idempotency_key, external_ref, bin_number, packed_items):
+    """Posts the PACKED callback to Salesforce Apex. Returns a result dict for /api/picks/recent."""
     logger.info(f"[SALESFORCE CALLBACK] Sending PackedNotification for RequestID: {packing_request_id} to {SALESFORCE_REST_CALLBACK}")
-    
-    sf_token = "sandbox_dummy_token"
+
+    # Callback Payload Schema (Sample_JSON_Payloads/3_callback_to_salesforce_request.json)
+    callback_payload = {
+        "cartId": cart_id,
+        "externalRef": external_ref,
+        "status": "PACKED",
+        "binNumber": bin_number,
+        "packedAtUtc": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        "packedItems": packed_items
+    }
+    result = {"payload": callback_payload, "authStatus": None, "authError": None,
+              "callbackHttpStatus": None, "callbackResponse": None, "attempts": 0, "success": False}
+
+    # LOG THE EXACT RAW JSON GOING TO SALESFORCE
+    logger.info(f"[OUTGOING CALLBACK PAYLOAD TO SALESFORCE]:\n{json.dumps(callback_payload, indent=2)}")
+
+    sf_token = None
     try:
         auth_data = {
             "grant_type": "client_credentials",
             "client_id": SALESFORCE_CLIENT_ID,
             "client_secret": SALESFORCE_CLIENT_SECRET
         }
-        res = requests.post(SALESFORCE_AUTH_URL, data=auth_data, timeout=5.0)
+        res = requests.post(SALESFORCE_AUTH_URL, data=auth_data, timeout=10.0)
+        result["authStatus"] = res.status_code
         if res.status_code == 200:
             sf_token = res.json().get("access_token")
+            logger.info("[AUTH SUCCESS] Obtained Salesforce Bearer token successfully!")
+        else:
+            result["authError"] = res.text
+            logger.error(f"[AUTH FAILED] Salesforce OAuth returned {res.status_code}: {res.text}")
     except Exception as e:
-        logger.warning(f"Salesforce Auth Notice: {e}")
+        result["authError"] = str(e)
+        logger.error(f"[AUTH FAILED] Could not reach Salesforce OAuth endpoint: {e}")
 
-    callback_payload = {
-        "cartId": cart_id,
-        "packingRequestId": packing_request_id,
-        "idempotencyKey": idempotency_key,
-        "externalRef": external_ref,
-        "status": "PACKED",
-        "binNumber": bin_number,
-        "packedAtUtc": datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
-        "packedItems": packed_items
-    }
-    
+    if not sf_token:
+        logger.error("[CALLBACK SKIPPED] No Salesforce token — order will NOT be updated in Salesforce")
+        return result
+
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {sf_token}"
     }
-    try:
-        res = requests.post(SALESFORCE_REST_CALLBACK, data=json.dumps(callback_payload), headers=headers, timeout=5.0)
-        logger.info(f"[CALLBACK SUCCESS] HTTP {res.status_code} | Order marked 'Pickup Ready' in Salesforce")
-    except Exception as e:
-        logger.error(f"[CALLBACK ERROR] Could not reach Salesforce endpoint: {e}")
+    for attempt in range(1, 4):
+        result["attempts"] = attempt
+        try:
+            res = requests.post(SALESFORCE_REST_CALLBACK, data=json.dumps(callback_payload), headers=headers, timeout=10.0)
+            result["callbackHttpStatus"] = res.status_code
+            try:
+                result["callbackResponse"] = res.json()
+            except ValueError:
+                result["callbackResponse"] = res.text
+            logger.info(f"[CALLBACK RESPONSE] Attempt {attempt} | HTTP {res.status_code} | Body: {res.text}")
+            if 200 <= res.status_code < 300:
+                result["success"] = True
+                return result
+            if res.status_code < 500:
+                return result  # client error (bad payload / auth) — retrying won't help
+        except Exception as e:
+            result["callbackResponse"] = str(e)
+            logger.error(f"[CALLBACK ERROR] Attempt {attempt} | Could not reach Salesforce endpoint: {e}")
+        time.sleep(2 * attempt)
+    return result
 
 # ==============================================================================
 # 5. PICK EXECUTION WORKER
@@ -228,6 +262,7 @@ def execute_fulfillment_job(job_data):
         logger.info(f"-> Picking Item {idx+1}/{len(cart_items)}: SKU '{sku}' (Qty: {qty}) from Bin {bin_number}")
         time.sleep(1.0)
         
+        # Check quantity picked vs requested
         packed_items_list.append({
             "cartItemId": cart_item_id,
             "sku": sku,
@@ -238,7 +273,10 @@ def execute_fulfillment_job(job_data):
         })
 
     logger.info(f"[JOB COMPLETED] All {len(cart_items)} item(s) deposited into exit basket")
-    send_packed_callback_to_salesforce(
+    record = job_data.get('record')
+    if record is not None:
+        record["jobStatus"] = "PACKED"
+    callback_result = send_packed_callback_to_salesforce(
         cart_id,
         packing_request_id,
         idempotency_key,
@@ -246,6 +284,8 @@ def execute_fulfillment_job(job_data):
         bin_number,
         packed_items_list
     )
+    if record is not None:
+        record["salesforceCallback"] = callback_result
 
 # ==============================================================================
 # 6. REST API SERVER (CLOUD HTTP HANDLER)
@@ -254,6 +294,33 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
     def log_message(self, format, *args): pass
 
     def do_GET(self):
+        # ----------------------------------------------------------------------
+        # GET /api/picks/last  -> exact JSON of the most recent pick request
+        # GET /api/picks/recent -> last 10 pick requests (newest first)
+        # ----------------------------------------------------------------------
+        if self.path in ('/api/picks/last', '/api/picks/recent'):
+            if not validate_bearer_token(self.headers.get('Authorization')):
+                self.send_response(401)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "unauthorized", "message": "Missing or invalid Bearer access token"}).encode('utf-8'))
+                return
+            if self.path == '/api/picks/last':
+                if not recent_picks:
+                    self.send_response(404)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "not_found", "message": "No pick requests received since last restart"}).encode('utf-8'))
+                    return
+                resp = recent_picks[0]
+            else:
+                resp = list(recent_picks)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(resp, indent=2).encode('utf-8'))
+            return
+
         accept_header = self.headers.get('Accept', '')
         if 'application/json' in accept_header:
             self.send_response(200)
@@ -265,7 +332,9 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 "target_salesforce": SALESFORCE_INSTANCE_URL,
                 "endpoints": {
                     "token": "POST /oauth/token",
-                    "pick": "POST /api/pick"
+                    "pick": "POST /api/pick",
+                    "last_pick": "GET /api/picks/last",
+                    "recent_picks": "GET /api/picks/recent"
                 }
             }
             self.wfile.write(json.dumps(health_resp, indent=2).encode('utf-8'))
@@ -295,6 +364,7 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
                 self.wfile.write(json.dumps(resp).encode('utf-8'))
+                logger.info(f"[OAUTH TOKEN ISSUED] Generated: {token[:20]}...")
             else:
                 self.send_response(401)
                 self.send_header('Content-Type', 'application/json')
@@ -321,6 +391,16 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": "Invalid JSON format", "details": str(e)}).encode('utf-8'))
                 return
+
+            # PRINT THE ENTIRE RAW INCOMING JSON BODY DIRECTLY TO LOGS
+            logger.info(f"\n=======================================================\n[INCOMING PICK JSON FROM SALESFORCE]:\n{json.dumps(event_data, indent=2)}\n=======================================================")
+            record = {
+                "receivedAtUtc": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                "request": event_data,
+                "jobStatus": "PICKING",
+                "salesforceCallback": None
+            }
+            recent_picks.appendleft(record)
 
             cart_id            = event_data.get('cartId', f'0a6xx{int(time.time())}')
             packing_request_id = event_data.get('packingRequestId', cart_id)
@@ -354,7 +434,8 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 'idempotencyKey': idempotency_key,
                 'externalRef': external_ref,
                 'binNumber': bin_number,
-                'cartItems': cart_items
+                'cartItems': cart_items,
+                'record': record
             }
             threading.Thread(target=execute_fulfillment_job, args=(job,), daemon=True).start()
             return
