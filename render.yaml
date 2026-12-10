@@ -11,3 +11,7 @@ services:
         value: jetarm_quicknosh_client
       - key: JETSON_CLIENT_SECRET
         value: jetarm_quicknosh_2026
+      - key: JETSON_URL
+        sync: false
+      - key: JETSON_SHARED_KEY
+        sync: false

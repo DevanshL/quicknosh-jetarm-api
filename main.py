@@ -2,6 +2,16 @@
 """
 QuickNosh Express — Cloud-Hosted Salesforce & JetArm Fulfillment API
 Ultra-Clean, Minimalist Status Page Edition with Full Raw JSON Logging
+
+Salesforce-facing API is unchanged (POST /oauth/token, POST /api/pick -> ACCEPTED, PACKED callback).
+Behind it, each pick job is forwarded to the JetArm (Jetson Orin NX, jetarm_shelf/service/server.py) through
+its Cloudflare tunnel, and the callback carries the arm's real per-item results.
+
+Render environment settings:
+  JETSON_URL          https://<tunnel>.trycloudflare.com  (the Jetson's tunnel address)
+  JETSON_SHARED_KEY   same value as QUICKNOSH_SHARED_KEY in the Jetson's ~/jetarm_shelf/.env
+Optional request field "testMode": true -> the arm picks, but NO callback is sent to Salesforce
+(for Postman tests); the result is in GET /api/picks/last.
 """
 
 import os
@@ -13,7 +23,7 @@ import threading
 import logging
 from collections import deque
 from datetime import datetime, timezone
-from http.server import SimpleHTTPRequestHandler, HTTPServer
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import requests
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
@@ -32,7 +42,16 @@ SALESFORCE_REST_CALLBACK = os.environ.get("SALESFORCE_REST_CALLBACK", f"{SALESFO
 SALESFORCE_CLIENT_ID     = os.environ.get("SALESFORCE_CLIENT_ID", "YOUR_SALESFORCE_CONNECTED_APP_CONSUMER_KEY")
 SALESFORCE_CLIENT_SECRET = os.environ.get("SALESFORCE_CLIENT_SECRET", "YOUR_SALESFORCE_CONNECTED_APP_CONSUMER_SECRET")
 
+JETSON_URL        = os.environ.get("JETSON_URL", "").rstrip("/")
+JETSON_SHARED_KEY = os.environ.get("JETSON_SHARED_KEY", "")
+JETSON_TIMEOUT_S  = 90       # one request to the Jetson (POST /job runs a readiness check first, up to ~60 s)
+POLL_EVERY_S      = 5        # ask the Jetson for job progress this often
+PER_UNIT_S        = 240      # give up on a job after this per unit (+ margin): matches the Jetson's pick timeout
+EST_PER_UNIT_S    = 90       # estimatedCompletionSeconds per unit in the ACCEPTED reply
+
 active_tokens = {}
+jobs_by_key = {}             # idempotencyKey -> record: a Salesforce retry never starts a second pick
+jetson_status = {"ready": None, "reason": "not checked yet", "checkedAtUtc": None}
 
 # Last raw pick requests received (in-memory; cleared on service restart)
 recent_picks = deque(maxlen=10)
@@ -123,12 +142,24 @@ HTML_DASHBOARD = """<!DOCTYPE html>
   <div class="card">
     <div class="success-icon">&#10003;</div>
     <h1>QuickNosh JetArm API</h1>
-    <div class="status-text">&#9679; SUCCESS &middot; SYSTEM ONLINE</div>
+    <div class="status-text">&#9679; CLOUD API ONLINE</div>
 
     <div class="info-box">
       <div class="info-row">
-        <span class="label">Status</span>
-        <span class="val" style="color: #10b981;">Operational (24/7)</span>
+        <span class="label">Cloud API</span>
+        <span class="val" style="color: #10b981;">&#9679; ONLINE</span>
+      </div>
+      <div class="info-row">
+        <span class="label">JetArm (Jetson)</span>
+        <span class="val" style="color: %%ARM_COLOR%%;">%%ARM_TEXT%%</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Arm check</span>
+        <span class="val">%%ARM_DETAIL%%</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Last pick</span>
+        <span class="val">%%LAST_PICK%%</span>
       </div>
       <div class="info-row">
         <span class="label">Target Org</span>
@@ -149,7 +180,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     </div>
 
     <div class="footer">
-      Connected to Salesforce D2C Commerce &middot; Ready for Orders
+      Connected to Salesforce D2C Commerce &middot; arm status refreshes every 30 s
     </div>
   </div>
 </body>
@@ -241,8 +272,115 @@ def send_packed_callback_to_salesforce(cart_id, packing_request_id, idempotency_
     return result
 
 # ==============================================================================
-# 5. PICK EXECUTION WORKER
+# 5. JETARM (JETSON) CLIENT + PICK EXECUTION WORKER
 # ==============================================================================
+def jetson(method, path, body=None, timeout=JETSON_TIMEOUT_S):
+    """(HTTP status, JSON) from the Jetson service, or (None, error text) if it cannot be reached."""
+    if not JETSON_URL or not JETSON_SHARED_KEY:
+        return None, "JETSON_URL / JETSON_SHARED_KEY not set on Render"
+    try:
+        res = requests.request(method, JETSON_URL + path, json=body, timeout=timeout,
+                               headers={"X-JetArm-Key": JETSON_SHARED_KEY})
+        try:
+            return res.status_code, res.json()
+        except ValueError:
+            return res.status_code, {"error": res.text[:300]}
+    except Exception as e:
+        return None, "robot offline (%s)" % type(e).__name__
+
+
+def refresh_jetson_status():
+    code, data = jetson("GET", "/health", timeout=15)
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    if code == 200:
+        st = {"ready": bool(data.get("ready")), "busy": bool(data.get("busy")), "progress": data.get("progress"),
+              "reason": data.get("reason"), "services": data.get("services"), "servos": data.get("servos"),
+              "camera": data.get("camera"), "checkedAtUtc": now}
+    elif code == 401:
+        st = {"ready": False, "reason": "Jetson refused the key (JETSON_SHARED_KEY mismatch)", "checkedAtUtc": now}
+    elif code is None:
+        st = {"ready": False, "reason": data, "checkedAtUtc": now}
+    else:
+        st = {"ready": False, "reason": "Jetson answered HTTP %d" % code, "checkedAtUtc": now}
+    jetson_status.clear()
+    jetson_status.update(st)
+    return st
+
+
+def jetson_status_loop():
+    while True:
+        refresh_jetson_status()
+        time.sleep(30)
+
+
+def items_result(cart_items, reason, packed=None):
+    """Callback items: what the arm packed (packed = Jetson packedItems) or nothing with a reason."""
+    done = {p.get("cartItemId"): p for p in (packed or [])}
+    out = []
+    for idx, item in enumerate(cart_items):
+        cid = item.get('cartItemId', f'0a9xx_item_{idx}')
+        qty = int(item.get('quantity', 1))
+        p = done.get(cid) or {}
+        got = int(p.get("quantityPacked") or 0)
+        out.append({
+            "cartItemId": cid,
+            "sku": item.get('sku', 'UNKNOWN'),
+            "quantityRequested": qty,
+            "quantityPacked": got,
+            "PickupStaus": "Full" if got == qty else "Partial" if got > 0 else "Not Picked",
+            "Reason": "Not Applicable" if got == qty else (p.get("Reason") or reason),
+        })
+    return out
+
+
+def run_on_arm(job_data, record):
+    """Send the cart to the Jetson and wait for its result. Returns the callback packedItems list."""
+    cart_items = job_data['cartItems']
+    body = {"cartId": job_data['cartId'], "idempotencyKey": job_data['idempotencyKey'], "cartItems": cart_items}
+    units = sum(int(i.get('quantity', 1)) for i in cart_items)
+    deadline = time.time() + PER_UNIT_S * max(units, 1) + 120
+
+    while True:                                                      # submit (wait while the arm is busy)
+        code, data = jetson("POST", "/job", body)
+        record["jetson"] = {"submitHttpStatus": code, "submitResponse": data}
+        if code in (200, 202):
+            break
+        if code == 409 and time.time() < deadline:
+            logger.info(f"[JETARM] busy with job {data.get('job')}, retrying in 15 s")
+            time.sleep(15)
+            continue
+        reason = (data.get("reason") if isinstance(data, dict) else data) or "robot not available"
+        if code == 409:
+            reason = "robot busy with another order"
+        elif code == 401:
+            reason = "robot refused the key"
+        elif code == 503:
+            reason = "robot not ready: %s" % reason
+        logger.error(f"[JETARM] job not started (HTTP {code}): {reason}")
+        return items_result(cart_items, reason)
+
+    job_id = data.get("jobId")
+    logger.info(f"[JETARM] job {job_id} accepted by the arm: {data.get('items')}")
+    last = data if data.get("status") in ("PICKING", "DONE") else {}
+    while last.get("status") != "DONE":                               # wait for the picks
+        if time.time() > deadline:
+            logger.error(f"[JETARM] job {job_id} did not finish in time")
+            return items_result(cart_items, "robot did not finish in time", last.get("packedItems"))
+        time.sleep(POLL_EVERY_S)
+        code, st = jetson("GET", f"/job/{job_id}", timeout=20)
+        if code == 200:
+            if st.get("progress") != last.get("progress"):
+                logger.info(f"[JETARM] job {job_id}: {st.get('progress')}")
+            last = st
+            record["jetson"]["job"] = st
+            jetson_status.update(busy=True, progress=st.get("progress"))      # status page shows live progress
+            record["jobStatus"] = "PICKING: %s" % st.get("progress")
+        else:
+            logger.warning(f"[JETARM] progress check failed ({code}): {st}")   # keep trying until the deadline
+    jetson_status.update(busy=False, progress=None)
+    return items_result(cart_items, "not picked", last.get("packedItems"))
+
+
 def execute_fulfillment_job(job_data):
     cart_id            = job_data['cartId']
     packing_request_id = job_data['packingRequestId']
@@ -250,42 +388,49 @@ def execute_fulfillment_job(job_data):
     external_ref       = job_data['externalRef']
     bin_number         = job_data.get('binNumber', 'BIN-A17-042')
     cart_items         = job_data.get('cartItems', [])
+    record             = job_data['record']
 
-    logger.info(f"[JOB STARTED] Processing Cart {cart_id} with {len(cart_items)} item type(s)")
-    
-    packed_items_list = []
-    for idx, item in enumerate(cart_items):
-        sku = item.get('sku', 'UNKNOWN')
-        qty = int(item.get('quantity', 1))
-        cart_item_id = item.get('cartItemId', f'0a9xx_item_{idx}')
-        
-        logger.info(f"-> Picking Item {idx+1}/{len(cart_items)}: SKU '{sku}' (Qty: {qty}) from Bin {bin_number}")
-        time.sleep(1.0)
-        
-        # Check quantity picked vs requested
-        packed_items_list.append({
-            "cartItemId": cart_item_id,
-            "sku": sku,
-            "quantityRequested": qty,
-            "quantityPacked": qty,
-            "PickupStaus": "Full",
-            "Reason": "Not Applicable"
-        })
+    logger.info(f"[JOB STARTED] Cart {cart_id}: {len(cart_items)} item type(s) -> JetArm")
+    try:
+        packed_items_list = run_on_arm(job_data, record)
+    except Exception as e:                                           # never leave Salesforce without an answer
+        logger.exception("[JOB ERROR]")
+        packed_items_list = items_result(cart_items, "robot error: %s" % e)
+    record["packedItems"] = packed_items_list
+    record["jobStatus"] = "PACKED"
+    logger.info(f"[JOB COMPLETED] {[(i['sku'], i['quantityPacked'], i['quantityRequested'], i['PickupStaus']) for i in packed_items_list]}")
 
-    logger.info(f"[JOB COMPLETED] All {len(cart_items)} item(s) deposited into exit basket")
-    record = job_data.get('record')
-    if record is not None:
-        record["jobStatus"] = "PACKED"
-    callback_result = send_packed_callback_to_salesforce(
-        cart_id,
-        packing_request_id,
-        idempotency_key,
-        external_ref,
-        bin_number,
-        packed_items_list
-    )
-    if record is not None:
-        record["salesforceCallback"] = callback_result
+    if job_data.get('testMode'):
+        record["salesforceCallback"] = {"skipped": "testMode: no callback sent to Salesforce",
+                                        "wouldSend": {"cartId": cart_id, "externalRef": external_ref, "status": "PACKED",
+                                                      "binNumber": bin_number, "packedItems": packed_items_list}}
+        logger.info("[TEST MODE] Salesforce callback NOT sent")
+        return
+    record["salesforceCallback"] = send_packed_callback_to_salesforce(
+        cart_id, packing_request_id, idempotency_key, external_ref, bin_number, packed_items_list)
+
+
+def dashboard_html():
+    st = dict(jetson_status)
+    if st.get("ready") is None:
+        color, text = "#94a3b8", "&#9679; CHECKING..."
+    elif st.get("busy"):
+        color, text = "#f59e0b", "&#9679; PICKING"
+    elif st.get("ready"):
+        color, text = "#10b981", "&#9679; READY"
+    else:
+        color, text = "#ef4444", "&#9679; OFFLINE / NOT READY"
+    if st.get("busy"):
+        detail = st.get("progress") or "picking"
+    elif st.get("ready"):
+        detail = "services, servos, camera OK"
+    else:
+        detail = st.get("reason") or "-"
+    esc = lambda t: str(t)[:120].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    last = recent_picks[0] if recent_picks else None
+    last_txt = "%s &middot; %s" % (esc(last["receivedAtUtc"]), esc(last["jobStatus"])) if last else "none since restart"
+    return (HTML_DASHBOARD.replace("%%ARM_COLOR%%", color).replace("%%ARM_TEXT%%", text)
+            .replace("%%ARM_DETAIL%%", esc(detail)).replace("%%LAST_PICK%%", last_txt))
 
 # ==============================================================================
 # 6. REST API SERVER (CLOUD HTTP HANDLER)
@@ -329,6 +474,7 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
             health_resp = {
                 "service": "QuickNosh JetArm Robotic Fulfillment Cloud API",
                 "status": "ONLINE",
+                "jetarm": dict(jetson_status),
                 "target_salesforce": SALESFORCE_INSTANCE_URL,
                 "endpoints": {
                     "token": "POST /oauth/token",
@@ -342,7 +488,7 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.end_headers()
-            self.wfile.write(HTML_DASHBOARD.encode('utf-8'))
+            self.wfile.write(dashboard_html().encode('utf-8'))
 
     def do_POST(self):
         content_len = int(self.headers.get('Content-Length', 0))
@@ -394,6 +540,19 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
 
             # PRINT THE ENTIRE RAW INCOMING JSON BODY DIRECTLY TO LOGS
             logger.info(f"\n=======================================================\n[INCOMING PICK JSON FROM SALESFORCE]:\n{json.dumps(event_data, indent=2)}\n=======================================================")
+            cart_id            = event_data.get('cartId', f'0a6xx{int(time.time())}')
+            packing_request_id = event_data.get('packingRequestId', cart_id)
+            idempotency_key    = event_data.get('idempotencyKey', f'{cart_id}-{int(time.time())}')
+
+            seen = jobs_by_key.get(idempotency_key)
+            if seen is not None:                    # Salesforce retried: same answer, no second pick
+                logger.info(f"[DUPLICATE] idempotencyKey {idempotency_key} already accepted, not picking again")
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps(seen["acceptedResponse"]).encode('utf-8'))
+                return
+
             record = {
                 "receivedAtUtc": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 "request": event_data,
@@ -401,10 +560,6 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 "salesforceCallback": None
             }
             recent_picks.appendleft(record)
-
-            cart_id            = event_data.get('cartId', f'0a6xx{int(time.time())}')
-            packing_request_id = event_data.get('packingRequestId', cart_id)
-            idempotency_key    = event_data.get('idempotencyKey', f'{cart_id}-{int(time.time())}')
             external_ref       = f"PACK-2026-{int(time.time())}"
             
             cart_items = event_data.get('cartItems', [])
@@ -416,7 +571,7 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 }]
 
             bin_number = event_data.get('binNumber', event_data.get('Bin_Location__c', 'BIN-A17-042'))
-            est_seconds = max(11, int(len(cart_items) * 11.5))
+            est_seconds = max(EST_PER_UNIT_S, EST_PER_UNIT_S * sum(int(i.get('quantity', 1)) for i in cart_items))
 
             accepted_resp = {
                 "status": "ACCEPTED",
@@ -427,6 +582,8 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
             self.wfile.write(json.dumps(accepted_resp).encode('utf-8'))
+            record["acceptedResponse"] = accepted_resp
+            jobs_by_key[idempotency_key] = record
 
             job = {
                 'cartId': cart_id,
@@ -435,7 +592,8 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 'externalRef': external_ref,
                 'binNumber': bin_number,
                 'cartItems': cart_items,
-                'record': record
+                'record': record,
+                'testMode': bool(event_data.get('testMode'))
             }
             threading.Thread(target=execute_fulfillment_job, args=(job,), daemon=True).start()
             return
@@ -445,8 +603,9 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
             self.end_headers()
 
 if __name__ == "__main__":
-    logger.info(f"Starting QuickNosh Cloud API Service on Port {PORT}...")
-    server = HTTPServer(('0.0.0.0', PORT), CloudIntegrationHandler)
+    logger.info(f"Starting QuickNosh Cloud API Service on Port {PORT}... (JetArm: {JETSON_URL or 'JETSON_URL not set'})")
+    threading.Thread(target=jetson_status_loop, daemon=True).start()
+    server = ThreadingHTTPServer(('0.0.0.0', PORT), CloudIntegrationHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
