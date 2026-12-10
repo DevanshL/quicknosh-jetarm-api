@@ -47,7 +47,8 @@ JETSON_SHARED_KEY = os.environ.get("JETSON_SHARED_KEY", "")
 JETSON_TIMEOUT_S  = 90       # one request to the Jetson (POST /job runs a readiness check first, up to ~60 s)
 POLL_EVERY_S      = 5        # ask the Jetson for job progress this often
 PER_UNIT_S        = 240      # give up on a job after this per unit (+ margin): matches the Jetson's pick timeout
-EST_PER_UNIT_S    = 90       # estimatedCompletionSeconds per unit in the ACCEPTED reply
+EST_PER_UNIT_S    = 60       # estimatedCompletionSeconds per unit in the ACCEPTED reply (same as the JetArm's est_unit_s)
+BETWEEN_UNITS_S   = 2        # pause between units on the JetArm (same as its between_units_s)
 
 active_tokens = {}
 jobs_by_key = {}             # idempotencyKey -> record: a Salesforce retry never starts a second pick
@@ -571,7 +572,8 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 }]
 
             bin_number = event_data.get('binNumber', event_data.get('Bin_Location__c', 'BIN-A17-042'))
-            est_seconds = max(EST_PER_UNIT_S, EST_PER_UNIT_S * sum(int(i.get('quantity', 1)) for i in cart_items))
+            units = max(1, sum(int(i.get('quantity', 1)) for i in cart_items))
+            est_seconds = EST_PER_UNIT_S * units + BETWEEN_UNITS_S * (units - 1)
 
             accepted_resp = {
                 "status": "ACCEPTED",
