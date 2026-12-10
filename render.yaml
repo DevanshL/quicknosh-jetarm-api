@@ -15,3 +15,7 @@ services:
         sync: false
       - key: JETSON_SHARED_KEY
         sync: false
+      - key: SALESFORCE_CLIENT_ID
+        sync: false
+      - key: SALESFORCE_CLIENT_SECRET
+        sync: false

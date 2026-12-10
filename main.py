@@ -19,6 +19,8 @@ import sys
 import time
 import json
 import secrets
+import base64
+from urllib.parse import parse_qs
 import threading
 import logging
 from collections import deque
@@ -201,6 +203,44 @@ def validate_bearer_token(auth_header):
     if token in active_tokens and time.time() < active_tokens[token]:
         return True
     return False
+
+def token_request_fields(headers, body):
+    """client_id / client_secret from a JSON body, a form body (standard OAuth client credentials,
+    e.g. a Salesforce Named Credential) or an HTTP Basic Authorization header."""
+    data = {}
+    text = body.decode('utf-8', 'replace')
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            data = {}
+    except ValueError:
+        data = {k: v[0] for k, v in parse_qs(text).items()}
+    auth = headers.get('Authorization') or ''
+    if auth.startswith('Basic ') and not data.get('client_id'):
+        try:
+            cid, _, csec = base64.b64decode(auth[6:].strip()).decode('utf-8').partition(':')
+            data['client_id'], data['client_secret'] = cid, csec
+        except Exception:
+            pass
+    return data
+
+
+def cart_problem(cart_items):
+    """Why this cart cannot be picked (None = fine)."""
+    if not isinstance(cart_items, list) or not cart_items:
+        return "cartItems is empty"
+    for i, item in enumerate(cart_items):
+        if not isinstance(item, dict):
+            return "cartItems[%d] is not an object" % i
+        try:
+            q = int(item.get('quantity', 1))
+        except (TypeError, ValueError):
+            return "cartItems[%d].quantity is not a whole number" % i
+        if q < 1:
+            return "cartItems[%d].quantity must be at least 1" % i
+        if not (item.get('sku') or item.get('productName')):
+            return "cartItems[%d] has no sku or productName" % i
+    return None
 
 # ==============================================================================
 # 4. SALESFORCE APEX REST CALLBACK CLIENT
@@ -499,10 +539,7 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
         # ENDPOINT 1: POST /oauth/token
         # ----------------------------------------------------------------------
         if self.path == '/oauth/token':
-            try:
-                data = json.loads(body.decode('utf-8'))
-            except Exception:
-                data = {}
+            data = token_request_fields(self.headers, body)
             if data.get('client_id') == JETSON_CLIENT_ID and data.get('client_secret') == JETSON_CLIENT_SECRET:
                 token = generate_bearer_token()
                 active_tokens[token] = time.time() + 3600
@@ -570,6 +607,16 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                     "sku": event_data['SKU'],
                     "quantity": int(event_data.get('Quantity', 1))
                 }]
+
+            problem = cart_problem(cart_items)
+            if problem:                             # nothing accepted: Salesforce sees the reason at once
+                recent_picks.remove(record)
+                logger.error(f"[REJECTED] {problem}")
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "bad_request", "message": problem}).encode('utf-8'))
+                return
 
             bin_number = event_data.get('binNumber', event_data.get('Bin_Location__c', 'BIN-A17-042'))
             units = max(1, sum(int(i.get('quantity', 1)) for i in cart_items))
