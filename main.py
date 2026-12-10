@@ -42,8 +42,8 @@ SALESFORCE_REST_CALLBACK = os.environ.get("SALESFORCE_REST_CALLBACK", f"{SALESFO
 SALESFORCE_CLIENT_ID     = os.environ.get("SALESFORCE_CLIENT_ID", "YOUR_SALESFORCE_CONNECTED_APP_CONSUMER_KEY")
 SALESFORCE_CLIENT_SECRET = os.environ.get("SALESFORCE_CLIENT_SECRET", "YOUR_SALESFORCE_CONNECTED_APP_CONSUMER_SECRET")
 
-JETSON_URL        = os.environ.get("JETSON_URL", "").rstrip("/")
-JETSON_SHARED_KEY = os.environ.get("JETSON_SHARED_KEY", "")
+JETSON_URL        = os.environ.get("JETSON_URL", "").strip().rstrip("/")      # strip: a pasted space/newline breaks the request
+JETSON_SHARED_KEY = os.environ.get("JETSON_SHARED_KEY", "").strip()
 JETSON_TIMEOUT_S  = 90       # one request to the Jetson (POST /job runs a readiness check first, up to ~60 s)
 POLL_EVERY_S      = 5        # ask the Jetson for job progress this often
 PER_UNIT_S        = 240      # give up on a job after this per unit (+ margin): matches the Jetson's pick timeout
