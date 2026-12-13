@@ -5,16 +5,17 @@ Ultra-Clean, Minimalist Status Page Edition with Full Raw JSON Logging
 
 Salesforce-facing API is unchanged (POST /oauth/token, POST /api/pick -> ACCEPTED, PACKED callback).
 Behind it, each pick job is forwarded to the JetArm (Jetson Orin NX, jetarm_shelf/service/server.py) through
-its Cloudflare tunnel, and the callback carries the arm's real per-item results.
+its ngrok tunnel, and the callback carries the arm's real per-item results.
 
 Render environment settings:
-  JETSON_URL          https://<tunnel>.trycloudflare.com  (the Jetson's tunnel address)
+  JETSON_URL          https://<name>.ngrok-free.app  (the Jetson's fixed ngrok address)
   JETSON_SHARED_KEY   same value as QUICKNOSH_SHARED_KEY in the Jetson's ~/jetarm_shelf/.env
 Optional request field "testMode": true -> the arm picks, but NO callback is sent to Salesforce
 (for Postman tests); the result is in GET /api/picks/last.
 """
 
 import os
+import queue
 import sys
 import time
 import json
@@ -48,11 +49,15 @@ JETSON_URL        = os.environ.get("JETSON_URL", "").strip().rstrip("/")      # 
 JETSON_SHARED_KEY = os.environ.get("JETSON_SHARED_KEY", "").strip()
 JETSON_TIMEOUT_S  = 90       # one request to the Jetson (POST /job runs a readiness check first, up to ~60 s)
 POLL_EVERY_S      = 5        # ask the Jetson for job progress this often
+STATUS_EVERY_S    = 300      # status page check only (orders never wait for it): ngrok free allows 20,000 requests a month, this uses ~8,900
 PER_UNIT_S        = 240      # give up on a job after this per unit (+ margin): matches the Jetson's pick timeout
 EST_PER_UNIT_S    = 60       # estimatedCompletionSeconds per unit in the ACCEPTED reply (same as the JetArm's est_unit_s)
 BETWEEN_UNITS_S   = 2        # pause between units on the JetArm (same as its between_units_s)
 
 active_tokens = {}
+last_order_no = 0
+order_no_lock = threading.Lock()
+order_line = queue.Queue()   # accepted orders, first come first served: one customer's whole order at a time
 jobs_by_key = {}             # idempotencyKey -> record: a Salesforce retry never starts a second pick
 jetson_status = {"ready": None, "reason": "not checked yet", "checkedAtUtc": None}
 
@@ -352,7 +357,7 @@ def refresh_jetson_status():
 def jetson_status_loop():
     while True:
         refresh_jetson_status()
-        time.sleep(30)
+        time.sleep(STATUS_EVERY_S)
 
 
 def items_result(cart_items, reason, packed=None):
@@ -369,7 +374,7 @@ def items_result(cart_items, reason, packed=None):
             "sku": item.get('sku', 'UNKNOWN'),
             "quantityRequested": qty,
             "quantityPacked": got,
-            "PickupStaus": "Full" if got == qty else "Partial" if got > 0 else "Not Picked",
+            "PickupStaus": "Full" if got == qty else "Partial" if got > 0 else "None",
             "Reason": "Not Applicable" if got == qty else (p.get("Reason") or reason),
         })
     return out
@@ -432,6 +437,7 @@ def execute_fulfillment_job(job_data):
     cart_items         = job_data.get('cartItems', [])
     record             = job_data['record']
 
+    record["jobStatus"] = "PICKING"
     logger.info(f"[JOB STARTED] Cart {cart_id}: {len(cart_items)} item type(s) -> JetArm")
     try:
         packed_items_list = run_on_arm(job_data, record)
@@ -448,8 +454,28 @@ def execute_fulfillment_job(job_data):
                                                       "binNumber": bin_number, "packedItems": packed_items_list}}
         logger.info("[TEST MODE] Salesforce callback NOT sent")
         return
-    record["salesforceCallback"] = send_packed_callback_to_salesforce(
-        cart_id, packing_request_id, idempotency_key, external_ref, bin_number, packed_items_list)
+    def callback():
+        record["salesforceCallback"] = send_packed_callback_to_salesforce(
+            cart_id, packing_request_id, idempotency_key, external_ref, bin_number, packed_items_list)
+    threading.Thread(target=callback, daemon=True).start()           # a slow Salesforce never holds up the next order
+
+
+def next_order_no():
+    """The time in seconds, moved on by 1 if already used: two customers in the same second never share a reference."""
+    global last_order_no
+    with order_no_lock:
+        last_order_no = max(int(time.time()), last_order_no + 1)
+        return last_order_no
+
+
+def order_loop():
+    """The only place that sends orders to the arm: the next order starts when the one before is finished."""
+    while True:
+        job = order_line.get()
+        try:
+            execute_fulfillment_job(job)
+        except Exception:                                            # one bad order never stops the line
+            logger.exception("[ORDER LINE ERROR]")
 
 
 def dashboard_html():
@@ -579,9 +605,10 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
 
             # PRINT THE ENTIRE RAW INCOMING JSON BODY DIRECTLY TO LOGS
             logger.info(f"\n=======================================================\n[INCOMING PICK JSON FROM SALESFORCE]:\n{json.dumps(event_data, indent=2)}\n=======================================================")
-            cart_id            = event_data.get('cartId', f'0a6xx{int(time.time())}')
+            order_no           = next_order_no()
+            cart_id            = event_data.get('cartId', f'0a6xx{order_no}')
             packing_request_id = event_data.get('packingRequestId', cart_id)
-            idempotency_key    = event_data.get('idempotencyKey', f'{cart_id}-{int(time.time())}')
+            idempotency_key    = event_data.get('idempotencyKey', f'{cart_id}-{order_no}')
 
             seen = jobs_by_key.get(idempotency_key)
             if seen is not None:                    # Salesforce retried: same answer, no second pick
@@ -595,11 +622,11 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
             record = {
                 "receivedAtUtc": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 "request": event_data,
-                "jobStatus": "PICKING",
+                "jobStatus": "WAITING",
                 "salesforceCallback": None
             }
             recent_picks.appendleft(record)
-            external_ref       = f"PACK-2026-{int(time.time())}"
+            external_ref       = f"PACK-2026-{order_no}"
             
             cart_items = event_data.get('cartItems', [])
             if not cart_items and 'SKU' in event_data:
@@ -645,7 +672,7 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
                 'record': record,
                 'testMode': bool(event_data.get('testMode'))
             }
-            threading.Thread(target=execute_fulfillment_job, args=(job,), daemon=True).start()
+            order_line.put(job)
             return
 
         else:
@@ -655,6 +682,7 @@ class CloudIntegrationHandler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     logger.info(f"Starting QuickNosh Cloud API Service on Port {PORT}... (JetArm: {JETSON_URL or 'JETSON_URL not set'})")
     threading.Thread(target=jetson_status_loop, daemon=True).start()
+    threading.Thread(target=order_loop, daemon=True).start()
     server = ThreadingHTTPServer(('0.0.0.0', PORT), CloudIntegrationHandler)
     try:
         server.serve_forever()
