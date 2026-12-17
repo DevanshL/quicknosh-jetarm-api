@@ -49,7 +49,7 @@ JETSON_URL        = os.environ.get("JETSON_URL", "").strip().rstrip("/")      # 
 JETSON_SHARED_KEY = os.environ.get("JETSON_SHARED_KEY", "").strip()
 JETSON_TIMEOUT_S  = 90       # one request to the Jetson (POST /job runs a readiness check first, up to ~60 s)
 POLL_EVERY_S      = 5        # ask the Jetson for job progress this often
-STATUS_EVERY_S    = 300      # status page check only (orders never wait for it): ngrok free allows 20,000 requests a month, this uses ~8,900
+STATUS_EVERY_S    = 180      # status page check only (orders never wait for it): ngrok free allows 20,000 requests a month, this uses ~14,400 (+1 after each order)
 PER_UNIT_S        = 240      # give up on a job after this per unit (+ margin): matches the Jetson's pick timeout
 EST_PER_UNIT_S    = 60       # estimatedCompletionSeconds per unit in the ACCEPTED reply (same as the JetArm's est_unit_s)
 BETWEEN_UNITS_S   = 2        # pause between units on the JetArm (same as its between_units_s)
@@ -476,6 +476,10 @@ def order_loop():
             execute_fulfillment_job(job)
         except Exception:                                            # one bad order never stops the line
             logger.exception("[ORDER LINE ERROR]")
+        try:
+            refresh_jetson_status()                                  # status page up to date right after every order
+        except Exception:
+            logger.exception("[STATUS CHECK ERROR]")
 
 
 def dashboard_html():
